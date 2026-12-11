@@ -1,0 +1,39 @@
+{
+  "name": "agent-browser-plugin-tinyfish",
+  "version": "0.1.0",
+  "description": "TinyFish plugin for agent-browser: TinyBrowser cloud browser provider (CDP)",
+  "type": "commonjs",
+  "bin": {
+    "agent-browser-plugin-tinyfish": "bin/plugin.js"
+  },
+  "files": [
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test",
+    "manifest": "echo '{\"protocol\":\"agent-browser.plugin.v1\",\"type\":\"plugin.manifest\",\"capability\":\"plugin.manifest\",\"request\":{}}' | node bin/plugin.js"
+  },
+  "keywords": [
+    "agent-browser",
+    "agent-browser-plugin",
+    "tinyfish",
+    "tinybrowser",
+    "browser-automation",
+    "browser-provider",
+    "cdp"
+  ],
+  "license": "MIT",
+  "homepage": "https://github.com/KeithZhai/agent-browser-plugin-tinyfish#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KeithZhai/agent-browser-plugin-tinyfish.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KeithZhai/agent-browser-plugin-tinyfish/issues"
+  }
+}
