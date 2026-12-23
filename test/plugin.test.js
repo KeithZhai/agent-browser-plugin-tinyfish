@@ -18,6 +18,7 @@ const SID = "tf-00000000-0000-4000-8000-000000000000";
 let server;
 let baseUrl;
 let lastReq;
+let calls = 0;
 
 before(async () => {
   server = http.createServer((req, res) => {
@@ -32,8 +33,24 @@ before(async () => {
           /* leave null */
         }
       }
-      lastReq = { method: req.method, url: req.url, key: req.headers["x-api-key"], body: parsed };
+      lastReq = { method: req.method, url: req.url, key: req.headers["x-api-key"], headers: req.headers, body: parsed };
+      calls += 1;
       res.setHeader("content-type", "application/json");
+      const key = req.headers["x-api-key"];
+      if (key === "tf-slow") return; // never answers
+      if (key === "tf-busy" && calls === 1) {
+        res.statusCode = 503;
+        res.setHeader("retry-after", "0");
+        return res.end(JSON.stringify({ error: { code: "SERVICE_BUSY", message: "busy" } }));
+      }
+      if (key === "tf-echo-secret") {
+        res.statusCode = 400;
+        return res.end(JSON.stringify({ error: { code: "INVALID_INPUT", message: "bad key tf-echo-secret" } }));
+      }
+      if (req.method === "DELETE" && req.url.startsWith("/fail")) {
+        res.statusCode = 500;
+        return res.end(JSON.stringify({ error: { code: "INTERNAL_ERROR", message: "not confirmed" } }));
+      }
       if (req.headers["x-api-key"] === "bad") {
         res.statusCode = 401;
         return res.end(
@@ -160,7 +177,83 @@ test("agent-browser's own launchOptions are not forwarded (only documented TinyB
     }),
     env()
   );
-  assert.deepEqual(lastReq.body, {});
+  assert.deepEqual(lastReq.body, { timeout_seconds: 300 });
+  assert.equal(lastReq.headers["x-tf-client-name"], "agent-browser-plugin-tinyfish");
+});
+
+test("an engine TinyBrowser cannot run fails before any request", async () => {
+  lastReq = null;
+  const { json } = await run(launch({ launchOptions: { engine: "lightpanda" } }), env());
+  assert.equal(json.success, false);
+  assert.match(json.error, /Chrome only/);
+  assert.equal(lastReq, null);
+});
+
+test("out-of-range timeouts fail before any request", async () => {
+  for (const timeout of [4, 86401]) {
+    lastReq = null;
+    const { json } = await run(launch({ launchOptions: { timeout_seconds: timeout } }), env());
+    assert.equal(json.success, false);
+    assert.equal(lastReq, null);
+  }
+});
+
+test("a malformed key is rejected without echoing it", async () => {
+  for (const key of ["tf-SECRETPART\nX", "tf SECRETPART", "tf-SECRETPART\u200b"]) {
+    lastReq = null;
+    const { out, json } = await run(launch({}), env({ TINYFISH_API_KEY: key }));
+    assert.equal(json.success, false);
+    assert.doesNotMatch(out, /SECRETPART/);
+    assert.equal(lastReq, null);
+  }
+});
+
+test("a key quoted in an API error is redacted, and the log file never holds it", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const logPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "abp-")), "plugin.log");
+  const { json } = await run(launch({}), env({ TINYFISH_API_KEY: "tf-echo-secret", TINYFISH_PLUGIN_LOG: logPath }));
+  assert.equal(json.success, false);
+  assert.match(json.error, /HTTP 400, INVALID_INPUT, bad key \[REDACTED\]/);
+  const logged = fs.readFileSync(logPath, "utf8");
+  assert.match(logged, /INVALID_INPUT/);
+  assert.doesNotMatch(logged, /tf-echo-secret/);
+});
+
+test("proxy env: off, custom with credentials", async () => {
+  await run(launch({}), env({ TINYFISH_BROWSER_PROXY: "off", TINYFISH_BROWSER_PROXY_COUNTRY: "JP" }));
+  assert.deepEqual(lastReq.body.proxy_config, { enabled: false });
+  await run(
+    launch({}),
+    env({ TINYFISH_BROWSER_PROXY_URL: "http://proxy:8080", TINYFISH_BROWSER_PROXY_USERNAME: "u", TINYFISH_BROWSER_PROXY_PASSWORD: "p" })
+  );
+  assert.deepEqual(lastReq.body.proxy_config, { type: "custom", url: "http://proxy:8080", username: "u", password: "p" });
+});
+
+test("a 503 with a short Retry-After is retried once", async () => {
+  calls = 0;
+  const { json } = await run(launch({}), env({ TINYFISH_API_KEY: "tf-busy" }));
+  assert.equal(json.success, true);
+  assert.equal(calls, 2);
+});
+
+test("a hung API ends inside the launch budget", async () => {
+  const started = Date.now();
+  const { json } = await run(launch({}), env({ TINYFISH_API_KEY: "tf-slow", TINYFISH_HTTP_TIMEOUT_MS: "500" }));
+  assert.equal(json.success, false);
+  assert.match(json.error, /timed out after 500ms/);
+  assert.ok(Date.now() - started < 5000);
+});
+
+test("the HTTP timeout override cannot pass agent-browser's limits", async () => {
+  const started = Date.now();
+  const { json } = await run(
+    { protocol: PROTOCOL, type: "browser.close", request: { sessionId: SID } },
+    env({ TINYFISH_API_KEY: "tf-slow", TINYFISH_HTTP_TIMEOUT_MS: "600000" })
+  );
+  assert.equal(json.success, false);
+  assert.match(json.error, /timed out after 12000ms/);
+  assert.ok(Date.now() - started < 14000);
 });
 
 test("documented fields nested under launchOptions are forwarded", async () => {
@@ -230,4 +323,22 @@ test("browser.close without a session id is a no-op", async () => {
   const { json } = await run({ protocol: PROTOCOL, type: "browser.close", request: {} }, env());
   assert.equal(json.success, true);
   assert.equal(lastReq, null);
+});
+
+test("a failed DELETE is reported, and the session id is URL-encoded", async () => {
+  const { json } = await run({ protocol: PROTOCOL, type: "browser.close", request: { sessionId: "fail/../x" } }, env());
+  assert.equal(json.success, false);
+  assert.match(json.error, /HTTP 500, INTERNAL_ERROR/);
+  assert.equal(lastReq.url, "/fail%2F..%2Fx");
+});
+
+test("launch then close round trip uses the returned cleanup", async () => {
+  const launched = await run(launch({ provider: "tinyfish", session: "default", launchOptions: { engine: "chrome" } }), env());
+  const closed = await run(
+    { protocol: PROTOCOL, type: "browser.close", capability: "browser.provider", request: launched.json.browser.cleanup },
+    env()
+  );
+  assert.equal(closed.json.success, true);
+  assert.equal(lastReq.method, "DELETE");
+  assert.equal(lastReq.url, `/${SID}`);
 });

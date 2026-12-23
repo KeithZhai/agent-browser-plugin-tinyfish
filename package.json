@@ -1,6 +1,6 @@
 {
   "name": "agent-browser-plugin-tinyfish",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "TinyFish plugin for agent-browser: TinyBrowser cloud browser provider (CDP)",
   "type": "commonjs",
   "bin": {

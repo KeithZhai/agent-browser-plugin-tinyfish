@@ -10,20 +10,26 @@
  *   browser.launch  ->  POST   https://api.browser.tinyfish.ai          (create a session)
  *   browser.close   ->  DELETE https://api.browser.tinyfish.ai/{id}     (end it)
  *
- * agent-browser connects to the returned `cdp_url` and drives the browser with
- * its own command surface.
- *
  * Protocol contract: read exactly one JSON request from stdin, write exactly
  * one JSON response to stdout, and exit 0. Nothing else may go to stdout.
  */
 
+const fs = require("node:fs");
+
 const PROTOCOL = "agent-browser.plugin.v1";
 const DEFAULT_API_BASE = "https://api.browser.tinyfish.ai";
+const CLIENT_NAME = "agent-browser-plugin-tinyfish";
 
-// agent-browser gives browser.launch 60 s and browser.close 15 s. Session
-// creation usually takes 10-30 s, so stay under each limit and still answer.
-const LAUNCH_TIMEOUT_MS = 55000;
-const CLOSE_TIMEOUT_MS = 12000;
+// agent-browser kills a launch after 60 s and a close after 15 s, including
+// npx startup. Stay well inside both.
+const LAUNCH_BUDGET_MS = 45000;
+const CLOSE_BUDGET_MS = 12000;
+// Unset, TinyBrowser keeps an idle session for the account maximum.
+const DEFAULT_SESSION_TIMEOUT_SECONDS = 300;
+const MAX_RETRY_AFTER_MS = 5000;
+const KEY_PATTERN = /^[!-~]+$/;
+
+class PluginError extends Error {}
 
 function write(body) {
   process.stdout.write(JSON.stringify({ protocol: PROTOCOL, ...body }));
@@ -31,8 +37,20 @@ function write(body) {
 function ok(body) {
   write({ success: true, ...body });
 }
-function fail(error) {
-  write({ success: false, error: String(error && error.message ? error.message : error) });
+function fail(message) {
+  log({ event: "error", message });
+  write({ success: false, error: message });
+}
+
+// agent-browser hides plugin errors, so TINYFISH_PLUGIN_LOG is the debug path.
+function log(entry) {
+  const path = process.env.TINYFISH_PLUGIN_LOG;
+  if (!path) return;
+  try {
+    fs.appendFileSync(path, JSON.stringify({ time: new Date().toISOString(), ...entry }) + "\n");
+  } catch {
+    // A broken log path must not break the protocol response.
+  }
 }
 
 async function readStdin() {
@@ -41,56 +59,91 @@ async function readStdin() {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-function config() {
-  const apiKey = process.env.TINYFISH_API_KEY || "";
-  const apiBase = String(process.env.TINYFISH_BROWSER_API_URL || DEFAULT_API_BASE).replace(/\/+$/, "");
-  return { apiKey, apiBase };
+function apiKey() {
+  const key = (process.env.TINYFISH_API_KEY || "").trim();
+  if (!key) throw new PluginError("No TinyFish credentials: set TINYFISH_API_KEY");
+  // fetch would quote a bad header value, key included, in its error.
+  if (!KEY_PATTERN.test(key)) {
+    throw new PluginError("TINYFISH_API_KEY contains spaces, control or non-ASCII characters");
+  }
+  return key;
 }
 
-async function api(method, path, body, defaultTimeoutMs) {
-  const { apiKey, apiBase } = config();
-  if (!apiKey) {
-    throw new Error("No TinyFish credentials: set TINYFISH_API_KEY");
-  }
-  const controller = new AbortController();
-  const timeoutMs = Number(process.env.TINYFISH_HTTP_TIMEOUT_MS) || defaultTimeoutMs;
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let res;
-  try {
-    res = await fetch(`${apiBase}${path}`, {
-      method,
-      headers: {
-        "X-API-Key": apiKey,
-        ...(body ? { "Content-Type": "application/json" } : {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: controller.signal,
-    });
-  } catch (err) {
-    if (err && err.name === "AbortError") {
-      throw new Error(`TinyFish ${method} ${path || "/"} timed out after ${timeoutMs}ms`);
+function apiBase() {
+  return String(process.env.TINYFISH_BROWSER_API_URL || DEFAULT_API_BASE).replace(/\/+$/, "");
+}
+
+function budget(defaultMs) {
+  const requested = Number(process.env.TINYFISH_HTTP_TIMEOUT_MS);
+  return Number.isFinite(requested) && requested > 0 ? Math.min(requested, defaultMs) : defaultMs;
+}
+
+function redact(text, key) {
+  return String(text).split(key).join("[REDACTED]");
+}
+
+async function api(method, path, body, budgetMs) {
+  const key = apiKey();
+  const deadline = Date.now() + budgetMs;
+  for (let attempt = 0; ; attempt++) {
+    const remaining = deadline - Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(1, remaining));
+    let res;
+    let text;
+    try {
+      res = await fetch(`${apiBase()}${path}`, {
+        method,
+        headers: {
+          "X-API-Key": key,
+          "X-TF-Client-Name": CLIENT_NAME,
+          ...(body ? { "Content-Type": "application/json" } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: controller.signal,
+        redirect: "error",
+      });
+      text = await res.text();
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        throw new PluginError(`TinyFish ${method} timed out after ${budgetMs}ms`);
+      }
+      const code = err && err.cause && typeof err.cause.code === "string" ? err.cause.code : "network error";
+      throw new PluginError(`TinyFish ${method} request failed: ${code}`);
+    } finally {
+      clearTimeout(timer);
     }
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
-  const text = await res.text();
-  let json;
-  try {
-    json = text ? JSON.parse(text) : {};
-  } catch {
-    json = { raw: text };
-  }
-  if (!res.ok) {
-    // Error shape: { "error": { "code", "message", "details"? }, "request_id" }
+    if (res.ok) {
+      try {
+        return text ? JSON.parse(text) : {};
+      } catch {
+        throw new PluginError(`TinyFish ${method} returned invalid JSON`);
+      }
+    }
+    const retryAfterMs = Number(res.headers.get("retry-after")) * 1000;
+    const wait = Number.isFinite(retryAfterMs) && retryAfterMs >= 0 ? retryAfterMs : 1000;
+    if (
+      attempt === 0 &&
+      [429, 503, 504].includes(res.status) &&
+      wait <= MAX_RETRY_AFTER_MS &&
+      deadline - Date.now() > wait + 5000
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      continue;
+    }
+    let json = {};
+    try {
+      json = JSON.parse(text);
+    } catch {
+      // Non-JSON error bodies keep only the status.
+    }
     const e = json && json.error && typeof json.error === "object" ? json.error : {};
     const parts = [`HTTP ${res.status}`];
-    if (e.code) parts.push(e.code);
-    if (e.message) parts.push(e.message);
-    if (json && json.request_id) parts.push(`request_id ${json.request_id}`);
-    throw new Error(`TinyFish ${method} ${path || "/"} failed: ${parts.join(", ")}`);
+    if (typeof e.code === "string") parts.push(e.code);
+    if (typeof e.message === "string") parts.push(e.message);
+    if (json && typeof json.request_id === "string") parts.push(`request_id ${json.request_id}`);
+    throw new PluginError(redact(`TinyFish ${method} failed: ${parts.join(", ")}`, key).slice(0, 300));
   }
-  return json;
 }
 
 function pick(src, ...keys) {
@@ -98,35 +151,48 @@ function pick(src, ...keys) {
   return undefined;
 }
 
-// Build the POST body. agent-browser sends `{ provider, session, launchOptions }`
-// and puts its own keys (headed, engine, userAgent, colorScheme) in
-// launchOptions. Only the fields TinyBrowser documents are forwarded:
-// url, timeout_seconds, proxy_config.
+function envProxy() {
+  const env = process.env;
+  const enabled = (env.TINYFISH_BROWSER_PROXY || "").trim().toLowerCase();
+  if (["off", "false", "0", "none"].includes(enabled)) return { enabled: false };
+  if (env.TINYFISH_BROWSER_PROXY_URL) {
+    const proxy = { type: "custom", url: env.TINYFISH_BROWSER_PROXY_URL };
+    if (env.TINYFISH_BROWSER_PROXY_USERNAME) proxy.username = env.TINYFISH_BROWSER_PROXY_USERNAME;
+    if (env.TINYFISH_BROWSER_PROXY_PASSWORD) proxy.password = env.TINYFISH_BROWSER_PROXY_PASSWORD;
+    return proxy;
+  }
+  if (env.TINYFISH_BROWSER_PROXY_COUNTRY) return { country_code: env.TINYFISH_BROWSER_PROXY_COUNTRY };
+  return undefined;
+}
+
+// agent-browser sends `{ provider, session, launchOptions }` with headed,
+// engine, userAgent and colorScheme. Only TinyBrowser's fields are forwarded.
 function sessionCreateBody(request) {
   const r = request && typeof request === "object" ? request : {};
   const opts = r.launchOptions && typeof r.launchOptions === "object" ? r.launchOptions : {};
   const src = { ...r, ...opts };
+
+  const engine = pick(src, "engine");
+  if (engine != null && engine !== "chrome") {
+    throw new PluginError(`TinyBrowser runs Chrome only; engine "${String(engine).slice(0, 40)}" is not supported`);
+  }
+
   const body = {};
+  const url = pick(src, "url") ?? process.env.TINYFISH_BROWSER_START_URL;
+  if (url) body.url = String(url);
 
-  const url = pick(src, "url");
-  if (url != null) body.url = String(url);
+  const timeout =
+    pick(src, "timeout_seconds", "timeoutSeconds") ??
+    process.env.TINYFISH_BROWSER_TIMEOUT_SECONDS ??
+    DEFAULT_SESSION_TIMEOUT_SECONDS;
+  const seconds = Number(timeout);
+  if (!Number.isInteger(seconds) || seconds < 5 || seconds > 86400) {
+    throw new PluginError("timeout_seconds must be an integer from 5 to 86400");
+  }
+  body.timeout_seconds = seconds;
 
-  let timeout = pick(src, "timeout_seconds", "timeoutSeconds");
-  if (timeout == null && process.env.TINYFISH_BROWSER_TIMEOUT_SECONDS) {
-    timeout = process.env.TINYFISH_BROWSER_TIMEOUT_SECONDS;
-  }
-  if (timeout != null) {
-    const n = Number(timeout);
-    if (!Number.isInteger(n)) throw new Error("timeout_seconds must be an integer (5-86400)");
-    body.timeout_seconds = n;
-  }
-
-  const proxy = pick(src, "proxy_config", "proxyConfig");
-  if (proxy != null) {
-    body.proxy_config = proxy;
-  } else if (process.env.TINYFISH_BROWSER_PROXY_COUNTRY) {
-    body.proxy_config = { country_code: process.env.TINYFISH_BROWSER_PROXY_COUNTRY };
-  }
+  const proxy = pick(src, "proxy_config", "proxyConfig") ?? envProxy();
+  if (proxy != null) body.proxy_config = proxy;
   return body;
 }
 
@@ -144,17 +210,20 @@ async function handle(input) {
   }
 
   if (type === "browser.launch") {
-    const session = await api("POST", "", sessionCreateBody(input.request), LAUNCH_TIMEOUT_MS);
-    if (!session.cdp_url) throw new Error("TinyFish did not return a cdp_url");
-    if (!session.session_id) throw new Error("TinyFish did not return a session_id");
+    const body = sessionCreateBody(input.request);
+    const session = await api("POST", "", body, budget(LAUNCH_BUDGET_MS));
+    if (typeof session.cdp_url !== "string" || !session.cdp_url) {
+      throw new PluginError("TinyFish did not return a cdp_url");
+    }
+    if (typeof session.session_id !== "string" || !session.session_id) {
+      throw new PluginError("TinyFish did not return a session_id");
+    }
+    log({ event: "launch", sessionId: session.session_id });
     return ok({
       browser: {
         cdpUrl: session.cdp_url,
         directPage: false,
-        metadata: {
-          sessionId: session.session_id,
-          baseUrl: session.base_url,
-        },
+        metadata: { sessionId: session.session_id, baseUrl: session.base_url },
         // agent-browser sends this back as the browser.close request.
         cleanup: { sessionId: session.session_id },
       },
@@ -164,12 +233,15 @@ async function handle(input) {
   if (type === "browser.close") {
     const r = input.request && typeof input.request === "object" ? input.request : {};
     const id = r.sessionId || r.session_id || r.id;
-    // DELETE is idempotent: an already-ended session still returns 204.
-    if (id) await api("DELETE", `/${encodeURIComponent(id)}`, undefined, CLOSE_TIMEOUT_MS);
+    if (id) {
+      // DELETE is idempotent: an already-ended session still returns 204.
+      await api("DELETE", `/${encodeURIComponent(String(id))}`, undefined, budget(CLOSE_BUDGET_MS));
+      log({ event: "close", sessionId: String(id) });
+    }
     return ok({});
   }
 
-  return fail(`unsupported request type: ${type}`);
+  return fail(`unsupported request type: ${String(type).slice(0, 60)}`);
 }
 
 (async () => {
@@ -185,6 +257,7 @@ async function handle(input) {
   try {
     await handle(input);
   } catch (err) {
-    fail(err);
+    // Only PluginError text is ours; anything else could quote request data.
+    fail(err instanceof PluginError ? err.message : "TinyFish plugin failed unexpectedly");
   }
 })();
